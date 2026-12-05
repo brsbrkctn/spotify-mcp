@@ -235,7 +235,7 @@ const getValidToken = async (forceRefresh = false) => {
 const server = new Server(
   {
     name: "spotify-mcp",
-    version: "1.6.0",
+    version: "1.6.1",
   },
   {
     capabilities: {
@@ -875,7 +875,7 @@ app.get("/debug", authMiddleware, async (req, res) => {
     const scopes = me.headers["x-oauth-scopes"] || "unknown";
 
     res.json({
-      serverVersion: "1.6.0",
+      serverVersion: "1.6.1",
       loggedInUser: {
         id: me.data.id,
         display_name: me.data.display_name,

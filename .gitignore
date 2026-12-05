@@ -4,3 +4,4 @@ node_modules
 .spotify-tokens.json
 .agents
 skills-lock.json
+.wrangler/

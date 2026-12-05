@@ -5,6 +5,11 @@ All notable changes to this project will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.0.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [1.6.1] - 2026-12-06
+
+### Added & Fixed
+- **Primary Cloudflare Workers Cron Keep-Alive (`keep-alive-worker/`)**: Deployed an autonomous Cloudflare Worker (`spotify-mcp-keepalive`) with a strict `*/10 * * * *` Cron Trigger, structured observability logging/tracing, 28s request timeout, and automatic retry on transient upstream errors. Unlike GitHub Actions `schedule` workflows (which are frequently delayed 7–18 hours under queue load) or cron-job.org (which auto-disables after consecutive transient HTTP errors), Cloudflare Cron Triggers run reliably every 10 minutes at the edge.
+
 ## [1.6.0] - 2026-11-22
 
 ### Added
