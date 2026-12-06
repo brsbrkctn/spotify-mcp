@@ -5,6 +5,14 @@ All notable changes to this project will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.0.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [1.6.2] - 2026-12-06
+
+### Fixed & Hardened
+- **Upstream Request Timeouts (`index.js`)**: Configured a global 10s Axios default timeout alongside explicit 6s `/health` and 10s Spotify API timeouts to eliminate silent socket hangs.
+- **Auth & Token Lifecycle Resilience (`index.js`)**: Added boot-load coalescing (`tokenLoadPromise`), concurrent token refresh locking (`refreshPromise`), `invalid_grant` token clearing, and clear `401` retry failure reporting.
+- **SSE & Process Stability (`index.js`)**: Added `try/catch` guards to `/mcp` and `/messages`, `sessionId` validation on `POST /messages` (preserving Poke.ai unauthenticated POST compatibility), `res.on("close")` cleanup, 25s SSE heartbeat comments (`: keepalive`), graceful `SIGTERM`/`SIGINT` shutdown, and `unhandledRejection`/`uncaughtException` protection.
+- **Deep Health & Worker Verification (`keep-alive-worker/`, `/health`)**: Added `?strict=true` (`503` on Supabase outage) and `hasSession` status to `/health`, sanitized error details, bumped Worker timeout to `30s` (62s total recovery window), and updated `spotify-mcp-keepalive` to inspect `supabase === "connected"` and surface Cron failures to Cloudflare observability.
+
 ## [1.6.1] - 2026-12-06
 
 ### Added & Fixed

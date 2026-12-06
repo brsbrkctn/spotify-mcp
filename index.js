@@ -15,6 +15,9 @@ import {
 
 dotenv.config();
 
+// Prevent hung upstream requests (Spotify / Supabase) from blocking Node or keep-alive probes
+axios.defaults.timeout = 10000;
+
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
 const TOKEN_PATH = path.join(__dirname, ".spotify-tokens.json");
 
@@ -73,32 +76,61 @@ let userTokens = {
   refresh_token: null,
   expires_at: null,
 };
+let tokenLoadPromise = null;
+let refreshPromise = null;
 
 /**
  * Loads tokens from Supabase or local disk if available.
- * Fails gracefully in diskless/read-only environments.
+ * Coalesces concurrent boot loads and fails gracefully in diskless/read-only environments.
  */
 const loadTokens = async () => {
-  if (SUPABASE_URL && SUPABASE_KEY) {
-    try {
-      log("[Auth] Connecting to Supabase to load tokens...");
-      const response = await axios.get(`${SUPABASE_URL}/rest/v1/spotify_auth`, {
-        params: { id: "eq.session" },
-        headers: {
-          apikey: SUPABASE_KEY,
-          Authorization: `Bearer ${SUPABASE_KEY}`,
-        },
-      });
+  if (tokenLoadPromise) return tokenLoadPromise;
 
-      if (response.data && response.data.length > 0) {
-        const row = response.data[0];
-        userTokens = {
-          access_token: row.access_token,
-          refresh_token: row.refresh_token,
-          expires_at: row.expires_at ? Number(row.expires_at) : null,
-        };
-        log("[Auth] Tokens loaded from Supabase.");
-        
+  tokenLoadPromise = (async () => {
+    if (SUPABASE_URL && SUPABASE_KEY) {
+      try {
+        log("[Auth] Connecting to Supabase to load tokens...");
+        const response = await axios.get(`${SUPABASE_URL}/rest/v1/spotify_auth`, {
+          params: { id: "eq.session" },
+          timeout: 8000,
+          headers: {
+            apikey: SUPABASE_KEY,
+            Authorization: `Bearer ${SUPABASE_KEY}`,
+          },
+        });
+
+        if (response.data && response.data.length > 0) {
+          const row = response.data[0];
+          userTokens = {
+            access_token: row.access_token,
+            refresh_token: row.refresh_token,
+            expires_at: row.expires_at ? Number(row.expires_at) : null,
+          };
+          log("[Auth] Tokens loaded from Supabase.");
+
+          if (userTokens.refresh_token && (!userTokens.expires_at || Date.now() > userTokens.expires_at)) {
+            try {
+              await refreshAccessToken();
+            } catch (refreshErr) {
+              console.warn("[Auth] Initial token refresh failed, will retry on request:", refreshErr.message);
+            }
+          }
+          return;
+        } else {
+          log("[Auth] No session found in Supabase. A new one will be created upon login.");
+        }
+      } catch (error) {
+        console.warn("[Auth] Could not load tokens from Supabase, falling back to local file:", error.response?.data || error.message);
+      }
+    }
+
+    // Local file fallback
+    try {
+      if (fs.existsSync(TOKEN_PATH)) {
+        const data = JSON.parse(fs.readFileSync(TOKEN_PATH, "utf8"));
+        userTokens = data;
+        log("[Auth] Tokens loaded from disk.");
+
         if (userTokens.refresh_token && (!userTokens.expires_at || Date.now() > userTokens.expires_at)) {
           try {
             await refreshAccessToken();
@@ -106,33 +138,15 @@ const loadTokens = async () => {
             console.warn("[Auth] Initial token refresh failed, will retry on request:", refreshErr.message);
           }
         }
-        return;
-      } else {
-        log("[Auth] No session found in Supabase. A new one will be created upon login.");
       }
     } catch (error) {
-      console.warn("[Auth] Could not load tokens from Supabase, falling back to local file:", error.response?.data || error.message);
+      console.warn("[Auth] Could not load tokens from disk:", error.message);
     }
-  }
+  })().finally(() => {
+    tokenLoadPromise = null;
+  });
 
-  // Local file fallback
-  try {
-    if (fs.existsSync(TOKEN_PATH)) {
-      const data = JSON.parse(fs.readFileSync(TOKEN_PATH, "utf8"));
-      userTokens = data;
-      log("[Auth] Tokens loaded from disk.");
-      
-      if (userTokens.refresh_token && (!userTokens.expires_at || Date.now() > userTokens.expires_at)) {
-        try {
-          await refreshAccessToken();
-        } catch (refreshErr) {
-          console.warn("[Auth] Initial token refresh failed, will retry on request:", refreshErr.message);
-        }
-      }
-    }
-  } catch (error) {
-    console.warn("[Auth] Could not load tokens from disk:", error.message);
-  }
+  return tokenLoadPromise;
 };
 
 /**
@@ -186,37 +200,61 @@ const saveTokens = async (tokens) => {
 
 /**
  * Refreshes the access token using the stored refresh token.
+ * Coalesces concurrent refresh calls and clears revoked refresh tokens on invalid_grant.
  */
 const refreshAccessToken = async () => {
+  if (refreshPromise) return refreshPromise;
+
   if (!userTokens.refresh_token) {
     throw new Error("No refresh token available. Please log in first.");
   }
 
-  try {
-    const response = await axios.post(
-      "https://accounts.spotify.com/api/token",
-      new URLSearchParams({
-        grant_type: "refresh_token",
-        refresh_token: userTokens.refresh_token,
-        client_id: SPOTIFY_CLIENT_ID,
-        client_secret: SPOTIFY_CLIENT_SECRET,
-      }),
-      { headers: { "Content-Type": "application/x-www-form-urlencoded" } }
-    );
-    
-    await saveTokens(response.data);
-    log("[Auth] Access token refreshed successfully.");
-  } catch (error) {
-    const errorData = error.response?.data || error.message;
-    console.error("[Auth] Refresh failed:", errorData);
-    throw new Error(typeof errorData === "object" ? JSON.stringify(errorData) : errorData);
-  }
+  refreshPromise = (async () => {
+    try {
+      const response = await axios.post(
+        "https://accounts.spotify.com/api/token",
+        new URLSearchParams({
+          grant_type: "refresh_token",
+          refresh_token: userTokens.refresh_token,
+          client_id: SPOTIFY_CLIENT_ID,
+          client_secret: SPOTIFY_CLIENT_SECRET,
+        }),
+        {
+          timeout: 10000,
+          headers: { "Content-Type": "application/x-www-form-urlencoded" },
+        }
+      );
+
+      await saveTokens(response.data);
+      log("[Auth] Access token refreshed successfully.");
+    } catch (error) {
+      const errorData = error.response?.data || error.message;
+      console.error("[Auth] Refresh failed:", errorData);
+      if (typeof errorData === "object" && errorData?.error === "invalid_grant") {
+        userTokens.refresh_token = null;
+        throw new Error("Spotify refresh token expired or revoked (invalid_grant). Please re-authenticate via /login.");
+      }
+      throw new Error(typeof errorData === "object" ? JSON.stringify(errorData) : errorData);
+    }
+  })().finally(() => {
+    refreshPromise = null;
+  });
+
+  return refreshPromise;
 };
 
 /**
- * Returns a valid access token, refreshing it if necessary or if forced.
+ * Returns a valid access token, waiting for any in-flight load and refreshing if necessary.
  */
 const getValidToken = async (forceRefresh = false) => {
+  if (tokenLoadPromise) {
+    await tokenLoadPromise.catch(() => {});
+  }
+
+  if (!userTokens.access_token) {
+    await loadTokens().catch(() => {});
+  }
+
   if (!userTokens.access_token) return null;
 
   // Refresh if forced or token expires in less than 1 minute
@@ -235,7 +273,7 @@ const getValidToken = async (forceRefresh = false) => {
 const server = new Server(
   {
     name: "spotify-mcp",
-    version: "1.6.1",
+    version: "1.6.2",
   },
   {
     capabilities: {
@@ -445,6 +483,7 @@ server.setRequestHandler(CallToolRequestSchema, async (request) => {
   const executeRequest = async (token) => {
     const api = axios.create({
       baseURL: "https://api.spotify.com/v1",
+      timeout: 10000,
       headers: { Authorization: `Bearer ${token}` },
     });
 
@@ -683,6 +722,10 @@ server.setRequestHandler(CallToolRequestSchema, async (request) => {
         }
       } catch (retryError) {
         console.error("[Auth] Token refresh retry failed:", retryError.message);
+        return {
+          isError: true,
+          content: [{ type: "text", text: `Spotify authentication failed: ${retryError.message}` }],
+        };
       }
     }
 
@@ -762,6 +805,7 @@ app.get("/health", async (req, res) => {
     try {
       await axios.get(`${SUPABASE_URL}/rest/v1/spotify_auth`, {
         params: { id: "eq.session", select: "id" },
+        timeout: 6000,
         headers: {
           apikey: SUPABASE_KEY,
           Authorization: `Bearer ${SUPABASE_KEY}`,
@@ -769,15 +813,20 @@ app.get("/health", async (req, res) => {
       });
       supabaseStatus = "connected";
     } catch (e) {
-      supabaseStatus = `error: ${e.message}`;
+      console.error("[Health] Supabase ping error:", e.message);
+      supabaseStatus = e.code ? `error: ${e.code}` : "error: unreachable";
     }
   }
 
-  res.json({
-    status: "ok",
+  const strict = req.query.strict === "true";
+  const statusCode = strict && supabaseStatus !== "connected" ? 503 : 200;
+
+  res.status(statusCode).json({
+    status: supabaseStatus === "connected" ? "ok" : "degraded",
     uptime: Math.floor(process.uptime()),
     timestamp: new Date().toISOString(),
     supabase: supabaseStatus,
+    hasSession: Boolean(userTokens.access_token || userTokens.refresh_token),
   });
 });
 
@@ -790,6 +839,7 @@ app.get("/debug", authMiddleware, async (req, res) => {
 
     const api = axios.create({
       baseURL: "https://api.spotify.com/v1",
+      timeout: 10000,
       headers: { Authorization: `Bearer ${accessToken}` },
     });
 
@@ -875,7 +925,7 @@ app.get("/debug", authMiddleware, async (req, res) => {
     const scopes = me.headers["x-oauth-scopes"] || "unknown";
 
     res.json({
-      serverVersion: "1.6.1",
+      serverVersion: "1.6.2",
       loggedInUser: {
         id: me.data.id,
         display_name: me.data.display_name,
@@ -896,34 +946,87 @@ app.get("/debug", authMiddleware, async (req, res) => {
 
 // SSE Transport
 let transport;
-app.get("/mcp", authMiddleware, async (req, res) => {
-  res.setHeader("X-Accel-Buffering", "no");
+let sseHeartbeatTimer = null;
 
-  if (transport) {
-    log("[SSE] Closing existing transport connection...");
-    try {
-      await transport.close();
-    } catch (err) {
-      log("[SSE] Error closing existing transport:", err.message);
+const clearSseHeartbeat = () => {
+  if (sseHeartbeatTimer) {
+    clearInterval(sseHeartbeatTimer);
+    sseHeartbeatTimer = null;
+  }
+};
+
+app.get("/mcp", authMiddleware, async (req, res) => {
+  try {
+    res.setHeader("X-Accel-Buffering", "no");
+
+    clearSseHeartbeat();
+
+    if (transport) {
+      log("[SSE] Closing existing transport connection...");
+      try {
+        await transport.close();
+      } catch (err) {
+        log("[SSE] Error closing existing transport:", err.message);
+      }
+    }
+
+    // Force reset server transport state to allow new connection
+    server._transport = undefined;
+
+    const currentTransport = new SSEServerTransport("/messages", res);
+    transport = currentTransport;
+
+    res.on("close", () => {
+      if (transport === currentTransport) {
+        clearSseHeartbeat();
+        transport = undefined;
+      }
+    });
+
+    await server.connect(currentTransport);
+
+    // Send standard SSE comment heartbeat every 25s to prevent idle proxy drops
+    sseHeartbeatTimer = setInterval(() => {
+      if (!res.writableEnded && !res.destroyed) {
+        res.write(": keepalive\n\n");
+      } else {
+        clearSseHeartbeat();
+      }
+    }, 25000);
+  } catch (err) {
+    clearSseHeartbeat();
+    console.error("[SSE] Failed to establish /mcp transport:", err.message);
+    if (!res.headersSent) {
+      res.status(500).send("Failed to establish SSE transport.");
+    } else if (!res.writableEnded) {
+      res.end();
     }
   }
-
-  // Force reset server transport state to allow new connection
-  server._transport = undefined;
-
-  transport = new SSEServerTransport("/messages", res);
-  await server.connect(transport);
 });
 
+// Intentionally exempt from authMiddleware per POKE_MCP_GUIDE.md (authenticated at GET /mcp handshake)
 app.post("/messages", async (req, res) => {
-  if (transport) {
+  if (!transport) {
+    return res.status(400).send("No active SSE transport.");
+  }
+
+  const querySessionId = req.query.sessionId;
+  if (querySessionId && transport.sessionId && querySessionId !== transport.sessionId) {
+    return res.status(404).send("SSE session expired or replaced.");
+  }
+
+  try {
     await transport.handlePostMessage(req, res, req.body);
-  } else {
-    res.status(400).send("No active SSE transport.");
+  } catch (err) {
+    console.error("[SSE] Failed handling POST /messages:", err.message);
+    if (!res.headersSent) {
+      res.status(500).send("Failed to handle message on SSE transport.");
+    }
   }
 });
 
 const PORT = process.env.PORT || 3000;
+let httpServer = null;
 
 // Export app for serverless environments (e.g. Vercel)
 export default app;
@@ -944,7 +1047,7 @@ const startServer = async () => {
   }
 
   if (!process.env.VERCEL) {
-    app.listen(PORT, () => {
+    httpServer = app.listen(PORT, () => {
       log(`\x1b[32m[Spotify MCP] Express server running at http://localhost:${PORT}\x1b[0m`);
       if (useStdio) {
         log(`[Spotify MCP] OAuth callback will be handled at ${REDIRECT_URI}. Run oauth authentication by visiting http://localhost:${PORT}/login`);
@@ -964,6 +1067,33 @@ const startServer = async () => {
       .catch((err) => console.error("[Auth] Failed to load tokens in background:", err.message));
   }
 };
+
+process.on("unhandledRejection", (reason) => {
+  console.error("[Spotify MCP] Unhandled Promise Rejection:", reason);
+});
+
+process.on("uncaughtException", (err) => {
+  console.error("[Spotify MCP] Uncaught Exception:", err);
+});
+
+const shutdown = async (signal) => {
+  log(`[Spotify MCP] Received ${signal}, shutting down gracefully...`);
+  clearSseHeartbeat();
+  if (transport) {
+    try {
+      await transport.close();
+    } catch (_) {}
+  }
+  if (httpServer) {
+    httpServer.close(() => process.exit(0));
+    setTimeout(() => process.exit(0), 3000).unref();
+  } else {
+    process.exit(0);
+  }
+};
+
+process.on("SIGTERM", () => shutdown("SIGTERM"));
+process.on("SIGINT", () => shutdown("SIGINT"));
 
 startServer().catch((err) => {
   console.error("[Spotify MCP] Failed to start server:", err);
